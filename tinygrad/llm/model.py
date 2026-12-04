@@ -330,6 +330,8 @@ class SSMConfig:
   gate_lower_bound: float|None = None  # kda: bounded decay gate
   full_rank: tuple[bool, bool] = (False, False)  # kda: the output (g) and decay (f) gates are full rank or low rank
   silu_gate: bool = False
+  qkv_gate: bool = False
+  beta_alpha: bool = False
 
 @dataclass(frozen=True)
 class HCConfig:  # manifold-constrained hyper-connections: count residual streams, mixed by a doubly stochastic matrix
@@ -339,6 +341,7 @@ class HCConfig:  # manifold-constrained hyper-connections: count residual stream
   low_rank: int = 0
   head: bool = False
   pre_delayed: bool = False
+  down_inject: bool = False
 
 @dataclass(frozen=True)
 class PLEConfig:
@@ -528,19 +531,24 @@ class GroupedRMSNorm:  # x: (B, T, count, dim), w: (count*dim,)
 
 class GatedResidual(HyperConnection):
   def __init__(self, config:TransformerConfig, inject:bool=True):
-    self.count, self.dim, low_rank = (hc:=unwrap(config.hc)).count, config.dim, hc.low_rank
+    self.count, self.dim, self.low_rank = (hc:=unwrap(config.hc)).count, config.dim, hc.low_rank
     self.norm = GroupedRMSNorm(self.count, self.dim, config.norm_eps)
-    self.down, self.up = Linear(self.count*self.dim, low_rank, bias=False), Linear(low_rank, self.count*self.dim, bias=False)
-    if inject: self.inject = Linear(self.count*self.dim, self.count, bias=False)
+    self.up = Linear(self.low_rank, self.count*self.dim, bias=False)
+    if inject and hc.down_inject: self.down_inject = Linear(self.count*self.dim, self.low_rank + self.count, bias=False)
+    else:
+      self.down = Linear(self.count*self.dim, self.low_rank, bias=False)
+      if inject: self.inject = Linear(self.count*self.dim, self.count, bias=False)
 
   def mix(self, xs:Tensor) -> tuple[Tensor, Tensor]:
     xn = self.norm(xs).flatten(2)
-    return (self.up((self.down(xn) / self.count).silu()).sigmoid() * xn).reshape(xs.shape).mean(2), xn
+    if hasattr(self, "down_inject"): down, inject = self.down_inject(xn).split([self.low_rank, self.count], dim=-1)
+    else: down, inject = self.down(xn), self.inject(xn) if hasattr(self, "inject") else xn
+    return (self.up((down / self.count).silu()).sigmoid() * xn).reshape(xs.shape).mean(2), inject
 
   def __call__(self, xs:Tensor, sublayer:Sublayer, pre:Tensor|None=None) -> tuple[Tensor, Tensor|None, Tensor|None]:
-    mixed, xn = self.mix(xs)
+    mixed, inject = self.mix(xs)
     out, aux = sublayer(mixed)
-    return xs + out.unsqueeze(2) * (self.inject(xn) / self.count).sigmoid().unsqueeze(-1) * 2, aux, pre
+    return xs + out.unsqueeze(2) * (inject / self.count).sigmoid().unsqueeze(-1) * 2, aux, pre
 
 class LoopCtrl:
   def __init__(self, config:TransformerConfig):
@@ -1079,12 +1087,13 @@ class GatedDeltaNetBlock(FFNBlock):
       else: self.ssm_g_a, self.ssm_g_b = Linear(config.dim, self.head_v_dim, bias=False), Linear(self.head_v_dim, ssm.inner_size, bias=False)
       if ssm.full_rank[1]: self.ssm_f = Linear(config.dim, ssm.inner_size, bias=False)
       else: self.ssm_f_a, self.ssm_f_b = Linear(config.dim, self.head_k_dim, bias=False), Linear(self.head_k_dim, ssm.inner_size, bias=False)
+      self.ssm_beta = Linear(config.dim, self.num_v_heads, bias=False)
     else:
-      self.attn_qkv = Linear(config.dim, self.conv_channels, bias=False)
       self.ssm_conv1d = {"weight": Tensor.zeros(self.conv_channels, self.ssm_conv_kernel)}
-      self.attn_gate = Linear(config.dim, ssm.inner_size, bias=False)
-      self.ssm_alpha = Linear(config.dim, self.num_v_heads, bias=False)
-    self.ssm_beta = Linear(config.dim, self.num_v_heads, bias=False)
+      if ssm.qkv_gate: self.attn_qkv_gate = Linear(config.dim, self.conv_channels + ssm.inner_size, bias=False)
+      else: self.attn_qkv, self.attn_gate = Linear(config.dim, self.conv_channels, bias=False), Linear(config.dim, ssm.inner_size, bias=False)
+      if ssm.beta_alpha: self.ssm_beta_alpha = Linear(config.dim, 2*self.num_v_heads, bias=False)
+      else: self.ssm_beta, self.ssm_alpha = (Linear(config.dim, self.num_v_heads, bias=False) for _ in range(2))
     self.ssm_dt = {"bias": Tensor.zeros(ssm.inner_size if ssm.kda else self.num_v_heads)}
     self.ssm_a = Tensor.zeros(self.num_v_heads, 1) if ssm.kda else Tensor.zeros(self.num_v_heads)
     self.ssm_norm, self.ssm_out = nn.RMSNorm(self.head_v_dim, config.norm_eps), Linear(ssm.inner_size, config.dim, bias=False)
@@ -1101,16 +1110,21 @@ class GatedDeltaNetBlock(FFNBlock):
     T_pad = x.max_shape[1]  # symbolic chunks are padded to their max size: one graph serves every size
 
     # input processing
-    out_gate = (self.ssm_g(x) if hasattr(self, "ssm_g") else self.ssm_g_b(self.ssm_g_a(x))) if is_kda else self.attn_gate(x)
+    if hasattr(self, "attn_qkv_gate"): qkv, out_gate = self.attn_qkv_gate(x).split([self.conv_channels, unwrap(self.config.ssm).inner_size], dim=-1)
+    else: out_gate = (self.ssm_g(x) if hasattr(self, "ssm_g") else self.ssm_g_b(self.ssm_g_a(x))) if is_kda else self.attn_gate(x)
+    if hasattr(self, "ssm_beta_alpha"): beta, alpha = self.ssm_beta_alpha(x).split([self.num_v_heads, self.num_v_heads], dim=-1)
+    else:
+      beta = self.ssm_beta(x)
+      alpha = (self.ssm_f(x) if hasattr(self, "ssm_f") else self.ssm_f_b(self.ssm_f_a(x))) if is_kda else self.ssm_alpha(x)
     out_gate = out_gate.reshape(B, T, self.num_v_heads, self.head_v_dim)
-    beta = self.ssm_beta(x).sigmoid().reshape(B, T, self.num_v_heads)
-    alpha = (self.ssm_f(x) if hasattr(self, "ssm_f") else self.ssm_f_b(self.ssm_f_a(x))) if is_kda else self.ssm_alpha(x)
+    beta = beta.sigmoid().reshape(B, T, self.num_v_heads)
     g, a = (alpha.float() + self.ssm_dt["bias"]).reshape(B, T, self.num_v_heads, -1), self.ssm_a.reshape(self.num_v_heads, -1)
     # the decay: log_alpha = softplus(g) * A, or bounded by gate_lower_bound: sigmoid(g * |A|) * lb
     log_alpha = g.softplus() * a if (lb:=unwrap(self.config.ssm).gate_lower_bound) is None else (g * a.abs()).sigmoid() * lb
 
     # qkv conv, conv_state is reset when starting from position 0
-    projs = (self.attn_q, self.attn_k, self.attn_v) if is_kda else (self.attn_qkv,)
+    projs:tuple[Callable[[Tensor], Tensor], ...] = (self.attn_q, self.attn_k, self.attn_v) if is_kda else \
+      (lambda _: qkv,) if hasattr(self, "attn_qkv_gate") else (self.attn_qkv,)
     convs = (self.ssm_conv1d_q, self.ssm_conv1d_k, self.ssm_conv1d_v) if is_kda else (self.ssm_conv1d,)
     states = self.conv_states if is_kda else [self.conv_state]
     conv_outs, conv_state_stores = zip(*(short_conv(s, proj(x), w["weight"].flatten(1), initial) for s, proj, w in zip(states, projs, convs)))
@@ -1288,7 +1302,8 @@ class Transformer:
     hc = HCConfig(kv[f'{arch}.hyper_connection.count'], kv.get(f'{arch}.hyper_connection.sinkhorn_iterations', 0),
                   kv.get(f'{arch}.hyper_connection.epsilon', 0.0),
                   kv.get(f'{arch}.hyper_connection.low_rank', 0),
-                  'output_hc_fn.weight' in state_dict, arch == 'deepseek41') if f'{arch}.hyper_connection.count' in kv else None
+                  'output_hc_fn.weight' in state_dict, arch == 'deepseek41',
+                  any(k.endswith('.hc_attn_down_inject.weight') for k in state_dict)) if f'{arch}.hyper_connection.count' in kv else None
     if hc is not None: state_dict = {re.sub(r'(hc_attn|hc_ffn|output_hc|\.ple)_', r'\1.', k):v for k,v in state_dict.items()}
     state_dict = {k.replace('.engram_', '.ple.'):v for k,v in state_dict.items()}
 
@@ -1318,7 +1333,8 @@ class Transformer:
       candidates = IndexerCandsConfig(**{k: kv[f'{arch}.attention.indexer.candidate_{k}'] for k in ('source_layer', 'top_k_blocks', 'block_size')})
     if arch in ('qwen35', 'qwen35moe', 'qwen4exp'):
       ssm = SSMConfig(**{k: kv[f'{arch}.ssm.{k}'] for k in ('conv_kernel','state_size','group_count','time_step_rank','inner_size')},
-                      silu_gate=arch != 'qwen4exp')
+                      silu_gate=arch != 'qwen4exp', qkv_gate=any(k.endswith('.attn_qkv_gate.weight') for k in state_dict),
+                      beta_alpha=any(k.endswith('.ssm_beta_alpha.weight') for k in state_dict))
       ssm_layers = tuple((i+1) % kv[f'{arch}.full_attention_interval'] != 0 for i in range(num_blocks))
     elif kda:
       ssm_layers = tuple(x == 0 for x in n_kv_heads)[:num_blocks]
